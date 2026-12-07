@@ -13,7 +13,12 @@ import zipfile
 import geometry
 
 ORIGINAL = "7f55626e94390e50fec7c72ef2c5788bf65071ed603b9fd4cbcac0e7244c7de5"
-RELEASE = "0d8e4324dfc9903e203a2a94221123f2354999c74d8471b5295b290a7aa2d9ef"
+PREVIOUS = {
+    "0d8e4324dfc9903e203a2a94221123f2354999c74d8471b5295b290a7aa2d9ef",
+    "9bfa00e530107ef37f6f39c73a972d491ab876c529ef5bdbb07dd699e46eaa73",
+    "f3d11e12ecb5d416838366a682f16aa17b6e537f5001b4c3b374741b101e84d0",
+}
+RELEASE = "a3a2d2bf0ffbc0a0ccc42abefcde4e8fd77d84c4dbcd80ae579e03badcbe323d"
 
 
 def digest(path):
@@ -40,26 +45,30 @@ def change(root, restore):
     backup = target.with_name(target.name+".before-edgewalls.bak")
     require_closed()
     current = digest(target)
-    if (restore and current == ORIGINAL) or (not restore and contents(target) == RELEASE):
+    installed = contents(target)
+    if (restore and current == ORIGINAL) or (not restore and installed == RELEASE):
         print("Already restored." if restore else "Already installed.")
         return
     if restore:
-        if contents(target) != RELEASE or digest(backup) != ORIGINAL:
+        if installed != RELEASE and installed not in PREVIOUS or digest(backup) != ORIGINAL:
             raise ValueError("The installed archive or backup is different from the supported version.")
         os.replace(backup,target)
         print("Original archive restored.")
         return
-    if current != ORIGINAL:
+    upgrading = installed in PREVIOUS
+    if current != ORIGINAL and not upgrading:
         raise ValueError("This installer requires the original supported Steam archive. Restore previous mods first.")
+    if upgrading and not backup.is_file():
+        raise ValueError("Upgrading requires the original .before-edgewalls.bak backup.")
     if backup.exists() and digest(backup) != ORIGINAL:
         raise ValueError("Existing backup differs from the original archive.")
     with tempfile.TemporaryDirectory(dir=target.parent,prefix="ledge-guard-") as work:
         stage = Path(work)/target.name
-        geometry.main(target,stage)
+        geometry.main(backup if upgrading else target,stage)
         if contents(stage) != RELEASE:
             raise ValueError("Output verification failed.")
         require_closed()
-        if digest(target) != ORIGINAL:
+        if digest(target) != current:
             raise ValueError("Game files changed during the build.")
         if not backup.exists():
             saved = Path(work)/"original.bak"

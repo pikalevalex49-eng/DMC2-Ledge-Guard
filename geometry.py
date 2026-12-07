@@ -14,6 +14,19 @@ HEIGHT = 135
 STEP_DOWN = 120
 INSET = 3
 PROBE_DISTANCES = (4, 16, 32)
+SILL_DEPTH = 215
+
+# Three static floor edges meet the moving cabin in Mission 12.
+# Rounded native endpoints distinguish this landing from surrounding ledges.
+LIFT_FRONT = (36850, -17863, 8921)
+LIFT_FAR = (36850, -17863, 9371)
+LIFT_EDGES = {
+    tuple(sorted(edge)) for edge in (
+        (LIFT_FRONT, LIFT_FAR),
+        (LIFT_FRONT, (37100, -17863, 8921)),
+        (LIFT_FAR, (37100, -17863, 9371)),
+    )
+}
 
 
 class Grid:
@@ -39,10 +52,10 @@ class Grid:
     def index(self, x, z):
         return math.floor((x-self.x)/self.sx), math.floor((z-self.z)/self.sz)
 
-    def has_floor(self, x, y, z):
+    def has_floor(self, x, y, z, *, overhead=False):
         for i in self.cells.get(self.index(x,z), ()):
             t = self.triangles[i]
-            if t[11] < 0.45:
+            if (t[11] > -0.25 if overhead else t[11] < 0.45):
                 continue
             ax,ay,az,bx,by,bz,cx,cy,cz = t[1:10]
             u,v = bx-ax,bz-az
@@ -54,7 +67,7 @@ class Grid:
             l = (u*(z-az)-v*(x-ax))/det
             if k >= -1e-6 and l >= -1e-6 and k+l <= 1.000001:
                 surface = ay+k*(by-ay)+l*(cy-ay)
-                if abs(surface-y) <= STEP_DOWN:
+                if (0 < surface-y < 400 if overhead else abs(surface-y) <= STEP_DOWN):
                     return True
         return False
 
@@ -145,6 +158,76 @@ def widen_pipe(floor, name):
 WALKWAYS = {127,175,176,177,178}
 
 
+def narrow_islands(edges):
+    """Find connected walkable patches that fit inside a narrow horizontal strip."""
+    links = defaultdict(set)
+    points = defaultdict(set)
+    for group in edges.values():
+        ids = [row[3] for row in group]
+        for a,b,_,i in group:
+            links[i].update(ids)
+            points[i].update(((a[0],a[2]),(b[0],b[2])))
+    remaining = set(points)
+    narrow = set()
+    while remaining:
+        seed = remaining.pop()
+        queue = [seed]
+        component = {seed}
+        while queue:
+            neighbours = remaining.intersection(links[queue.pop()])
+            remaining.difference_update(neighbours)
+            component.update(neighbours)
+            queue.extend(neighbours)
+        vertices = sorted(set.union(*(points[i] for i in component)))
+        # A convex polygon's minimum width is perpendicular to a hull edge.
+        def half(seq):
+            hull = []
+            for p in seq:
+                while len(hull)>=2:
+                    a,b = hull[-2:]
+                    if (b[0]-a[0])*(p[1]-a[1]) > (b[1]-a[1])*(p[0]-a[0]):
+                        break
+                    hull.pop()
+                hull.append(p)
+            return hull
+        hull = half(vertices)[:-1]+half(reversed(vertices))[:-1]
+        for a,b in zip(hull,hull[1:]+hull[:1]):
+            dx,dz = b[0]-a[0],b[1]-a[1]
+            depth = max((x-a[0])*(-dz)+(z-a[1])*dx for x,z in hull)
+            if depth <= SILL_DEPTH*math.hypot(dx,dz):
+                narrow.update(component)
+                break
+    return narrow
+
+
+def wall_behind(grid, x,y,z,nx,nz):
+    """Intersect the inward clearance ray with native walls at torso height."""
+    y += 75
+    cells = {grid.index(x+d*nx,z+d*nz) for d in (0,SILL_DEPTH)}
+    xs,zs = zip(*cells)
+    ids = set()
+    for cx in range(min(xs),max(xs)+1):
+        for cz in range(min(zs),max(zs)+1):
+            ids.update(grid.cells.get((cx,cz),()))
+    for i in ids:
+        t = grid.triangles[i]
+        denom = nx*t[10]+nz*t[12]
+        if abs(denom)<0.1:
+            continue
+        distance = -(x*t[10]+y*t[11]+z*t[12]+t[13])/denom
+        if not 0 <= distance <= SILL_DEPTH:
+            continue
+        # Project onto the vertical plane with the strongest normal component.
+        axis = 3 if abs(t[10])>abs(t[12]) else 1
+        p = z+distance*nz if axis==3 else x+distance*nx
+        a,b,c = ((t[j+axis],t[j+2]) for j in (0,3,6))
+        signs = [(v[0]-u[0])*(y-u[1])-(v[1]-u[1])*(p-u[0])
+                 for u,v in ((a,b),(b,c),(c,a))]
+        if min(signs)>=-0.01 or max(signs)<=0.01:
+            return True
+    return False
+
+
 def widen_walkways(floor):
     for i in sorted(WALKWAYS):
         t = floor.triangles[i]
@@ -173,6 +256,8 @@ def build_room(data, name=None):
         return data,0
     floor = Grid(data[floor_pos:ceiling_pos])
     walls = Grid(data[wall_pos:])
+    native_walls = Grid(data[wall_pos:])
+    ceiling = Grid(data[ceiling_pos:wall_pos])
     pipe_room = name in (PIPE_ROOM,"st03_000.hdt")
     walkway_room = name == "st03_008.hdt"
     pipe_ends = widen_pipe(floor,name) if pipe_room else set()
@@ -187,11 +272,19 @@ def build_room(data, name=None):
             b,c = c,b
         for p,q,opposite in ((a,b,c),(b,c,a),(c,a,b)):
             edges[tuple(sorted((p,q)))].append((p,q,opposite,i))
+    sills = narrow_islands(edges)
     count = 0
     for group in edges.values():
         if len(group) != 1:
             continue
         a,b,opposite,i = group[0]
+        if name == "st05_009.hdt":
+            endpoints = tuple(sorted(tuple(map(round, point)) for point in (a, b)))
+            if endpoints in LIFT_EDGES:
+                continue
+        widened = (pipe_room and floor.triangles[i][0]==PIPE_MATERIAL) or (walkway_room and i in WALKWAYS)
+        if i in sills and not widened:
+            continue
         if i in pipe_ends or (walkway_room and i in WALKWAYS and abs(a[2]-b[2]) < 1):
             continue
         dx,dy,dz = (b[i]-a[i] for i in range(3))
@@ -199,6 +292,11 @@ def build_room(data, name=None):
         if length < 1:
             continue
         nx,nz = dz/length,-dx/length
+        # A sloping lip narrower than a doorway can be a scripted drop into
+        # another part of the room. Keep the downhill exit and its cheek edges open.
+        face = floor.triangles[i]
+        ramp_exit = (length <= 400 and face[11] < 0.995 and
+                     face[10]*nx + face[12]*nz < -0.05)
         altitude = (opposite[0]-a[0])*nx + (opposite[2]-a[2])*nz
         if altitude <= 0.001:
             continue
@@ -223,6 +321,11 @@ def build_room(data, name=None):
             if j<n:
                 x,y,z = point((j+0.5)/n)
                 exposed = not any(floor.has_floor(x-d*nx,y,z-d*nz) for d in PROBE_DISTANCES)
+                if exposed and not widened:
+                    exposed = (not ramp_exit and
+                               not any(ceiling.has_floor(x+d*nx,y,z+d*nz,overhead=True)
+                                       for d in (0,60,130)) and
+                               not wall_behind(native_walls,x,y,z,nx,nz))
             if exposed and start is None:
                 start = j
             if not exposed and start is not None:
